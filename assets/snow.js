@@ -84,6 +84,7 @@
   }
   function step(now){
     raf = 0;
+    if(last && now - last < 30){ start(); return; }                 // 11-30 초당 약 30번만 그림(120Hz 폰에서 4배 절약, 느린 눈이라 차이 없음)
     var dt = last ? Math.min(0.05, (now - last) / 1000) : 0.016; last = now; t += dt;
     wind = Math.sin(t * 0.07) * 8;                                // 아주 느린 바람
     for(var i = 0; i < flakes.length; i++){

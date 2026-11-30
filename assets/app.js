@@ -18,8 +18,47 @@ var GUD = {
   todayCount: 0, todayMine: 0, reachers: [],
   data: null,                 // {inbox, sent, diary, latestTs, lastReadTs} — uid 기반 원본
   rosterArr: [], fullByUid: {}, uidByFull: {}, rosterReady: false,
-  adminContact: null            // 로그인 화면 "비번 문의처" (시설별)
+  adminContact: null,           // 로그인 화면 "비번 문의처" (시설별)
+  oven: null                    // 🍞 v4.1.0 — 12월 '대신 감사해U' 식빵 오븐 {t,n,g,ph} — 서버가 보낼 때만(밀알복지재단 · 이벤트 기간) 값이 있음
 };
+
+/* ================= 🍞 v4.1.0 — 12월 이벤트 '대신 감사해U' 연결 =================
+ *  · 서버(02_Router/18_Oven)가 로그인·폴링·쪽지·일기 응답에 oven 을 실어 보냄 → 요청 추가 없음
+ *  · 화면 코드(assets/oven.js)는 oven 값이 처음 생길 때만 불러옴 → 대상이 아니거나 기간 밖이면 내려받지도 않음
+ *  · 응답에 'oven' 키가 없으면(옛 백엔드) 아무것도 바꾸지 않음 */
+function ovenSig(o) { return o ? [o.t, o.n, o.g, o.ph].join("|") : ""; }
+// 🔍 v4.1.1 — 기기 시계는 '숨길 때만' 씀(악용 불가): 결과 화면 기간이 지나면 남은 값이 있어도 표시 안 함
+function ovenExpired() {
+  var h = GU.OVEN && GU.OVEN.HIDE_AFTER ? Date.parse(GU.OVEN.HIDE_AFTER) : 0;
+  return !!h && Date.now() >= h;
+}
+var _ovenLocalAt = 0;   // 🔍 v4.1.1 — 내가 쓴 직후 15초 동안은, 먼저 출발한 폴링 응답의 '조금 낮은' 값으로 숫자가 뒤로 가지 않게
+function ovenPublish(o, fromWrite) {
+  if (o === undefined) return;
+  o = (o && typeof o === "object" && typeof o.t === "number") ? { t: o.t, n: o.n || 0, g: o.g || 0, ph: o.ph === "end" ? "end" : "on" } : null;
+  if (o && ovenExpired()) o = null;
+  if (fromWrite) _ovenLocalAt = Date.now();
+  else if (o && GUD.oven && o.ph === GUD.oven.ph && o.t < GUD.oven.t && Date.now() - _ovenLocalAt < 15000) return;
+  if (ovenSig(o) === ovenSig(GUD.oven)) return;   // 값이 같으면 화면·저장소 그대로(무변경 폴링 비용 0)
+  GUD.oven = o;
+  if (o) loadOvenJs();
+  saveSnap();
+  try { window.dispatchEvent(new Event("gu-oven")); } catch (e) {}
+}
+window.ovenPublish = ovenPublish;
+var _ovenJs = null;
+function loadOvenJs() {
+  if (window.GU_OVEN) return Promise.resolve(true);
+  if (_ovenJs) return _ovenJs;
+  _ovenJs = new Promise(function (res) {
+    var s = document.createElement("script");
+    s.src = "assets/oven.js?v=" + (GU.VERSION || "");
+    s.onload = function () { res(!!window.GU_OVEN); };
+    s.onerror = function () { _ovenJs = null; res(false); };   // 못 받으면 평소 화면 그대로 — 다음 갱신 때 다시 시도
+    document.head.appendChild(s);
+  });
+  return _ovenJs;
+}
 function kstDayLocal(ms) {
   return new Date(Number(ms) + 9 * 3600000).toISOString().slice(0, 10);
 }
@@ -229,6 +268,14 @@ function dashboardShape() {
     noticeGlobal: GUD.notices.global
   };
 }
+// 🆕 11-30 — 무변경 응답용: 값은 처음 읽을 때 dashboardShape() 를 한 번만 불러 채움 (dashboardShape 항목이 늘면 여기도 추가)
+function lazyDashboardShape() {
+  var full = null, o = { ok: true, _unchanged: true };
+  ["temperature", "inbox", "sent", "unreadCount", "isAdmin", "emailNotify", "diary", "reachers", "todayCount", "todayMine", "noticeFacility", "noticeGlobal"].forEach(function (k) {
+    Object.defineProperty(o, k, { enumerable: true, get: function () { if (!full) full = dashboardShape(); return full[k]; } });
+  });
+  return o;
+}
 // ⚡ 빠른 부팅용 화면 스냅샷 저장 (비밀번호는 넣지 않음)
 function saveSnap() {
   if (!GUD.uid) return;
@@ -239,6 +286,7 @@ function saveSnap() {
       rewards: GUD.rewards, notices: GUD.notices,
       todayCount: GUD.todayCount, todayMine: GUD.todayMine, day: kstDayLocal(Date.now()),
       reachers: GUD.reachers || [],
+      oven: GUD.oven,   // 🍞 v4.1.0 — 다시 열 때 첫 화면부터 오븐이 보이게
       me: { fac: s.fac, dept: s.dept, name: s.name, rank: s.rank }
     });
   } catch (e) {}
@@ -277,6 +325,7 @@ async function syncRefreshImpl() {
   var r = await GU.authApi("getUpdates", { sinceTs: d.latestTs });
   if (genStale(tag)) return { ok: false };
   if (!(r && r.ok)) return { ok: false };
+  ovenPublish(r.oven === undefined ? null : r.oven);   // 🍞 무변경 응답에도 실려 옴(값이 바뀔 때만 화면 갱신) · 🔍 v4.1.1 키가 없으면(이벤트 정리된 백엔드) 지움
   if (r.resync) { GUD.data = null; return syncRefreshImpl(); }
   var changed = false;
   if (typeof r.lastReadTs === "number" && r.lastReadTs > d.lastReadTs) { d.lastReadTs = r.lastReadTs; changed = true; }
@@ -320,6 +369,7 @@ async function populateFromLogin(uid, password, r) {
   if (r.todayCounts && r.todayCounts.total > GUD.todayCount) GUD.todayCount = r.todayCounts.total;
   GUD.reachers = r.reachers || [];
   GU.session = Object.assign({ uid: uid, pw: password, adminRole: GUD.adminRole }, r.me || {});
+  ovenPublish(r.oven === undefined ? null : r.oven);   // 🍞 · 🔍 v4.1.1 키가 없으면(옛·정리된 백엔드) 오븐 지움 — 남은 기기 값이 영구히 남지 않게
   await loadRosterFull(r.rosterVersion, r.rosterFull);
   var d = GU.dataCache.load(uid);
   if (d) {
@@ -411,6 +461,8 @@ function fastBootShape() {
     GUD.todayCount = sameDay ? (snap.todayCount || 0) : 0;
     GUD.todayMine = sameDay ? (snap.todayMine || 0) : 0;
     GUD.reachers = Array.isArray(snap.reachers) ? snap.reachers : [];
+    GUD.oven = (snap.oven && typeof snap.oven.t === "number" && !ovenExpired()) ? snap.oven : null;   // 🍞 v4.1.0 — 서버 확인 뒤 최신값으로 바뀜 (🔍 v4.1.1 기간 지난 값은 버림)
+    if (GUD.oven) loadOvenJs();
     GU.session = Object.assign({ uid: uid, pw: saved.pw, adminRole: GUD.adminRole }, snap.me || {});
     GUD.fullByUid = {}; GUD.uidByFull = {};
     ro.staff.forEach(function (s) { registerPerson(s.id, s.fac, s.dept, s.name, s.rank); });
@@ -451,8 +503,10 @@ async function apiCall(p) {
     case "getDashboard": {
       var sy = await syncRefresh();
       if (!GUD.data) return { ok: false, error: "연결이 불안정해요. 잠시 후 다시 시도해주세요." };
+      // 🆕 11-30 — 무변경(또는 연결 실패)이면 화면용 데이터를 미리 만들지 않음(3분마다 쪽지 최대 1,000개 변환 생략).
+      //    쪽지함 열기처럼 결과를 실제로 읽는 곳에서만 그때 한 번 만들어 돌려줌 → 읽는 쪽 동작은 그대로
+      if (sy && (sy.unchanged || sy.ok === false)) { var lz = lazyDashboardShape(); if (sy.ok === false) lz._stale = true; return lz; }
       var shape = dashboardShape();
-      if (sy && sy.unchanged) shape._unchanged = true;   // ⚡ 무변경 신호 → 화면 갱신 생략용
       if (sy && sy.ok === false) shape._unchanged = true; // 🆕 v3.8.7 — 동기화 실패(연결 문제)면 옛 캐시 그대로 → 헛 리렌더 생략 (표시값 동일)
       return shape;
     }
@@ -481,6 +535,7 @@ async function apiCall(p) {
       if (sr && sr.ok && !genStale(tagS)) {   // 🆕 v3.8.7 — 응답이 왔을 때 세션이 바뀌었으면 화면·저장소에 반영하지 않음
         GUD._localWriteAt = Date.now();          // 🆕 부팅 확인 응답이 이보다 먼저 출발했으면 내 온도를 되돌리지 않게
         if (typeof sr.myTemp === "number") GUD.temp = sr.myTemp;
+        if (sr.oven) ovenPublish(sr.oven, true);   // 🍞 v4.1.0 — 식빵 오븐 +1 바로 반영
         GUD.todayCount++;
         GUD.todayMine++;   // 내가 보낸 쪽지는 우리 시설 집계에 포함
         if (GUD.data) {
@@ -497,6 +552,7 @@ async function apiCall(p) {
       if (gr && gr.ok && !genStale(tagG)) {   // 🆕 v3.8.7 — 세션이 바뀐 뒤의 늦은 응답은 반영하지 않음
         GUD._localWriteAt = Date.now();
         if (typeof gr.newTemp === "number") GUD.temp = gr.newTemp;
+        if (gr.oven) ovenPublish(gr.oven, true);   // 🍞 v4.1.0
         if (GUD.data && gr.entry) {
           GUD.data.diary = GU.mergeDiary(GUD.data.diary, [gr.entry]);
           GU.dataCache.save(GUD.uid, GUD.data);
@@ -2108,6 +2164,7 @@ function Dashboard({
   const [reachers, setReachers] = useState((initialData && Array.isArray(initialData.reachers)) ? initialData.reachers : []); // ⚡ 하단 티커 — 캐시 부팅 시 첫 화면부터 표시
   const knownTsRef = useRef(new Set());
   const initialLoadRef = useRef(true);
+  const lastSyncAtRef = useRef(0);   // 🆕 11-30 — 마지막으로 서버와 맞춘 시각(앱으로 돌아올 때 30초 안이면 다시 안 물어봄)
   const handleOpenInboxRef = useRef(null);
   // 🆕 v3.8.7 — 언마운트 뒤 남는 타이머 정리(로그아웃 직후 setState·헛 요청 방지). 동작은 그대로.
   const mountedRef = useRef(true);
@@ -2122,6 +2179,21 @@ function Dashboard({
     };
   }, []);
 
+  // 🍞 v4.1.0 — 12월 '대신 감사해U': 오븐 값이 있으면(밀알복지재단 · 이벤트 기간) 큰 온도계 자리에 식빵 오븐, 내 온도는 작게
+  const [oven, setOven] = useState(GUD.oven);
+  const [ovenUi, setOvenUi] = useState(!!window.GU_OVEN);
+  const [ovenFail, setOvenFail] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const ensure = () => {
+      if (!GUD.oven || window.GU_OVEN) { if (window.GU_OVEN) setOvenUi(true); return; }
+      loadOvenJs().then(ok => { if (!alive) return; if (ok) { setOvenUi(true); setOvenFail(false); } else setOvenFail(true); });
+    };
+    const onOven = () => { if (!alive) return; setOven(GUD.oven); ensure(); };
+    window.addEventListener("gu-oven", onOven);
+    onOven();
+    return () => { alive = false; window.removeEventListener("gu-oven", onOven); };
+  }, []);
   // ⭐ 직원 명단 prefetch 보장 — 로그인 응답으로 이미 확보했으면 생략 (요청 1회 절감)
   useEffect(() => {
     if (!GUD.rosterReady) getPrefetch();
@@ -2162,6 +2234,7 @@ function Dashboard({
       name: me,
       password: pw
     });
+    if (r.ok && !r._stale) lastSyncAtRef.current = Date.now();
     if (r.ok) {
       if (r._unchanged && !initialLoadRef.current) {   // ⚡ 무변경 폴링 → setState·전체 리렌더 생략
         if (opts.silent !== true) setLoading(false);
@@ -2287,8 +2360,9 @@ function Dashboard({
         });
       }
     }, jitter);
+    const recentlySynced = () => Date.now() - lastSyncAtRef.current < 30000;   // 🆕 11-30 — 잠금 해제·앱 전환 직후 중복 요청 방지
     const onVisible = () => {
-      if (!document.hidden) {
+      if (!document.hidden && !recentlySynced()) {
         load({
           silent: true
         });
@@ -2302,7 +2376,7 @@ function Dashboard({
     const onBack = () => {
       if (backTimer) clearTimeout(backTimer);
       backTimer = setTimeout(() => {
-        if (!document.hidden) load({
+        if (!document.hidden && !recentlySynced()) load({
           silent: true
         });
       }, 1200);
@@ -2554,7 +2628,13 @@ function Dashboard({
     style: {
       color: temp >= 100 ? "#D4920A" : temp >= 80 ? "#8A8F94" : "#9C5A22"
     }
-  }, temp >= 100 ? 100 : temp >= 80 ? 80 : 60, "°C"))), /*#__PURE__*/React.createElement("div", {
+  }, temp >= 100 ? 100 : temp >= 80 ? 80 : 60, "°C"))), oven && !ovenFail ? (ovenUi && window.GU_OVEN ? /*#__PURE__*/React.createElement(React.Fragment, null,   // 🍞 v4.1.0
+    /*#__PURE__*/React.createElement(window.GU_OVEN.OvenCard, { oven: oven, temp: temp, isAdmin: isAdmin }),
+    /*#__PURE__*/React.createElement(window.GU_OVEN.MyTempMini, { temp: temp })
+  ) : /*#__PURE__*/React.createElement("div", {   // oven.js 를 받는 잠깐 — 같은 높이 자리만 잡아 화면이 튀지 않게
+    className: "mb-3",
+    style: { height: 560, borderRadius: 24, background: "rgba(255,255,255,0.7)" }
+  })) : /*#__PURE__*/React.createElement("div", {
     className: "card-hero p-7 mb-3 slideUp",
     style: {
       animationDelay: "0.11s"
@@ -2990,7 +3070,8 @@ function ComposeModal({
       newTemp: r.myTemp,
       rose: r.rose,
       reason: r.reason,
-      milestone: r.milestone || 0
+      milestone: r.milestone || 0,
+      oven: r.oven || null   // 🍞 v4.1.0 — 이벤트 기간이면 식빵 오븐 알림으로
     });
     // 🆕 v3.8.7 — 마무리(성공 창 닫기)를 '한 번만' 실행되게 묶는다.
     //    자동 타이머와 사용자가 누른 '확인' 이 둘 다 부를 수 있으므로 doneRef 로 첫 호출만 통과시킨다.
@@ -3267,7 +3348,14 @@ function ComposeModal({
     onClick: () => send(),
     disabled: sending,
     className: "w-full py-4 rounded-2xl btn btn-g text-sm disabled:opacity-60 track-tight"
-  }, sending ? "보내는 중…" : "감사 전하기 💙"))), success && /*#__PURE__*/React.createElement(SuccessModal, {
+  }, sending ? "보내는 중…" : "감사 전하기 💙"))), success && (success.oven && window.GU_OVEN ? /*#__PURE__*/React.createElement(window.GU_OVEN.OvenSuccess, {   // 🍞 v4.1.0 — 식빵 온도가 주인공, 내 온도는 아래 작게
+    kind: "note",
+    oven: success.oven,
+    my: { oldTemp: success.oldTemp, newTemp: success.newTemp, rose: success.rose, reason: success.reason, milestone: success.milestone },
+    onDone: () => {
+      if (finishRef.current) finishRef.current();
+    }
+  }) : /*#__PURE__*/React.createElement(SuccessModal, {
     oldTemp: success.oldTemp,
     newTemp: success.newTemp,
     rose: success.rose,
@@ -3277,7 +3365,7 @@ function ComposeModal({
     onDone: () => {
       if (finishRef.current) finishRef.current();
     }
-  }));
+  })));
 }
 
 // ⭐ SuccessModal 새 마일스톤 문구 적용
@@ -3727,6 +3815,7 @@ function DiaryModal({
   const [text, setText] = useState("");
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(null);
+  const [ovenPop, setOvenPop] = useState(null);   // 🍞 v4.1.0 — 이벤트 기간 일기 저장 알림
   const [saveErr, setSaveErr] = useState(""); // 저장 실패 안내 (글은 지우지 않음)
   const [showAll, setShowAll] = useState(false);
   const [pdfBusy, setPdfBusy] = useState(false);
@@ -3810,6 +3899,10 @@ function DiaryModal({
       rose,
       newTemp
     });
+    if (r.oven && window.GU_OVEN) setOvenPop({   // 🍞 v4.1.0 — 식빵 오븐 +1 알림(내 온도는 아래 작게)
+      oven: r.oven,
+      my: { oldTemp: temp, newTemp, rose, reason: r.reason, milestone: r.milestone || 0 }
+    });
     if (typeof onSaved === "function") onSaved({
       newTemp,
       rose,
@@ -3857,7 +3950,7 @@ function DiaryModal({
     canNext = viewM < CAL_MAX;
   const selEntries = useMemo(() => entries.filter(e => e.date === selDate).sort((a, b) => b.ts - a.ts), [entries, selDate]);
   const allSorted = useMemo(() => [...entries].sort((a, b) => b.ts - a.ts), [entries]);
-  return /*#__PURE__*/React.createElement("div", {
+  return /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
     className: "fixed inset-0 z-[80] flex items-end sm:items-center justify-center sm:p-4 fadeIn glass-overlay"
   }, /*#__PURE__*/React.createElement("div", {
     className: "glass w-full max-w-md rounded-t-[28px] sm:rounded-[28px] max-h-[92vh] overflow-hidden flex flex-col"
@@ -4136,7 +4229,13 @@ function DiaryModal({
     }
   }, fmtKor(e.date)), /*#__PURE__*/React.createElement("p", {
     className: "text-sm font-semibold text-slate-700 leading-relaxed whitespace-pre-wrap track-tight"
-  }, e.text))))))));
+  }, e.text)))))))), ovenPop && window.GU_OVEN && /*#__PURE__*/React.createElement(window.GU_OVEN.OvenSuccess, {   // 🍞 v4.1.0 — 일기 저장 알림(식빵 온도가 주인공)
+    kind: "diary",
+    oven: ovenPop.oven,
+    my: ovenPop.my,
+    autoMs: 3400,
+    onDone: () => setOvenPop(null)
+  }));
 }
 // ============================================================
 // 관리자 모드
@@ -4615,7 +4714,7 @@ function App() {
   // 저장된 로그인이 더 이상 유효하지 않음(비밀번호 초기화·비활성) 또는 다른 탭에서 로그아웃 → 로그인 화면으로
   var handleAuthLost = function () {
     bumpGen();   // 🆕 v3.8.7 — 진행 중이던 요청의 늦은 응답 무효화
-    GUD.uid = 0; GUD.pw = ""; GUD.data = null; GUD.rosterReady = false; _pf = null; GU.session = null;
+    GUD.uid = 0; GUD.pw = ""; GUD.data = null; GUD.rosterReady = false; _pf = null; GU.session = null; GUD.oven = null;
     setMe(""); setPwS(""); setIsAdmin(false); setAdminOpen(false); setInitialData(null);
   };
   var handleLogout = function () {
@@ -4624,7 +4723,7 @@ function App() {
     GU.clearAuth();
     bumpGen();   // 🆕 v3.8.7 — 캐시를 지운 뒤 늦게 도착하는 응답이 다시 써 넣지 못하게
     if (GUD.uid) { GU.dataCache.clear(GUD.uid); GU.snapCache.clear(GUD.uid); }   // 공용 PC 개인정보 보호
-    GUD.uid = 0; GUD.pw = ""; GUD.data = null; GUD.rosterReady = false; _pf = null; GU.session = null;
+    GUD.uid = 0; GUD.pw = ""; GUD.data = null; GUD.rosterReady = false; _pf = null; GU.session = null; GUD.oven = null;
     setMe(""); setPwS(""); setIsAdmin(false); setAdminOpen(false); setInitialData(null);
   };
   // 다른 탭에서 같은 사용자가 로그아웃하면 이 탭도 로그인 화면으로 (옛 세션으로 계속 폴링하지 않게)
